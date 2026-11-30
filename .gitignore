@@ -9,3 +9,4 @@ archive/
 tmp/
 unsigned/
 .env
+__pycache__/
