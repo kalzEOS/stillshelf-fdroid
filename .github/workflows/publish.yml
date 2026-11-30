@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: StillShelf release tag containing the F-Droid APK
-        required: true
+        description: Optional current stable/beta tag (blank discovers both automatically)
+        required: false
         type: string
 permissions:
   contents: read
@@ -17,6 +17,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       publish: ${{ steps.release.outputs.publish }}
@@ -24,91 +25,64 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Select release
+      - name: Test release selection and channel safeguards
+        run: python3 -m unittest discover -s tests -v
+      - name: Select stable and optional beta releases
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [ -n "$REQUESTED_TAG" ]; then
-            release=$(gh release view "$REQUESTED_TAG" --repo kalzEOS/stillshelf --json tagName,assets,isDraft,isPrerelease)
-          else
-            release=$(gh release view --repo kalzEOS/stillshelf --json tagName,assets,isDraft,isPrerelease)
-          fi
-          tag=$(jq -r .tagName <<< "$release")
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          asset="StillShelf-$tag-fdroid.zip"
-          if [ "$tag" = "v0.9.2" ] && ! jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset)' <<< "$release" >/dev/null; then
-            asset="StillShelf-$tag-fdroid.apk"
-          fi
-          if ! jq -e --arg asset "$asset" '(.isDraft or .isPrerelease | not) and any(.assets[]; .name == $asset)' <<< "$release" >/dev/null; then
-            if [ -n "$REQUESTED_TAG" ]; then exit 1; fi
-            echo 'publish=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -z "$REQUESTED_TAG" ]; then
-            deployed=$(curl -fsSL --max-time 30 https://kalzeos.github.io/stillshelf-fdroid/release-tag.txt || true)
-            if [ "$deployed" = "$tag" ]; then
-              echo 'publish=false' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
-          echo 'publish=true' >> "$GITHUB_OUTPUT"
+          gh api --paginate --slurp 'repos/kalzEOS/stillshelf/releases?per_page=100' > "$RUNNER_TEMP/releases.json"
+          status=$(curl --silent --show-error --location --retry 2 --max-time 30 --output "$RUNNER_TEMP/deployed-channels.json" --write-out '%{http_code}' https://kalzeos.github.io/stillshelf-fdroid/release-channels.json)
+          case "$status" in
+            200) ;;
+            404) rm -f "$RUNNER_TEMP/deployed-channels.json" ;;
+            *) echo "::error::Could not read deployed channel state: HTTP $status"; exit 1 ;;
+          esac
+          python3 scripts/release_channels.py select --releases "$RUNNER_TEMP/releases.json" --plan "$RUNNER_TEMP/release-plan.json" --deployed "$RUNNER_TEMP/deployed-channels.json" --requested-tag "$REQUESTED_TAG"
       - name: Install F-Droid tools
         if: steps.release.outputs.publish == 'true'
         run: |
           python3 -m venv "$RUNNER_TEMP/fdroid-venv"
           "$RUNNER_TEMP/fdroid-venv/bin/python" -m pip install 'fdroidserver==2.4.5' 'androguard==4.1.4'
           echo "$RUNNER_TEMP/fdroid-venv/bin" >> "$GITHUB_PATH"
-      - name: Download F-Droid APK
+      - name: Download and verify selected F-Droid APKs
         if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          RELEASE_ASSET: ${{ steps.release.outputs.asset }}
         run: |
           set -euo pipefail
-          mkdir -p repo
-          gh release download "$RELEASE_TAG" --repo kalzEOS/stillshelf --pattern "$RELEASE_ASSET" --dir "$RUNNER_TEMP"
-          apk="StillShelf-$RELEASE_TAG-fdroid.apk"
-          if [[ "$RELEASE_ASSET" == *.zip ]]; then
-            unzip -p "$RUNNER_TEMP/$RELEASE_ASSET" "$apk" > "repo/$apk"
-          else
-            cp "$RUNNER_TEMP/$RELEASE_ASSET" "repo/$apk"
-          fi
-          echo "Downloaded and extracted $apk"
-          sdk="$ANDROID_HOME/build-tools"
-          signer=$(find "$sdk" -name apksigner -type f | sort -V | tail -n 1)
+          mkdir -p repo "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/badging"
+          jq -r '.releases[] | [.tag, .asset] | @tsv' "$RUNNER_TEMP/release-plan.json" > "$RUNNER_TEMP/selected-assets.tsv"
+          while IFS=$'\t' read -r tag asset; do
+            gh release download "$tag" --repo kalzEOS/stillshelf --pattern "$asset" --dir "$RUNNER_TEMP/downloads"
+          done < "$RUNNER_TEMP/selected-assets.tsv"
+          python3 scripts/release_channels.py extract --plan "$RUNNER_TEMP/release-plan.json" --downloads "$RUNNER_TEMP/downloads"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           test -x "$signer" || { echo "::error::apksigner not found"; exit 1; }
-          echo "Using $signer"
-          "$signer" verify --print-certs "repo/$apk" > "$RUNNER_TEMP/apk-cert.txt"
-          cat "$RUNNER_TEMP/apk-cert.txt"
-          cert=$(sed -nE 's/^(Signer #[0-9]+ certificate|V[0-9]+([.][0-9]+)? Signer: certificate) SHA-256 digest:[[:space:]]*//p' "$RUNNER_TEMP/apk-cert.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sort -u)
-          if [ "$cert" != "7c11480ade8034453fd12540fcac2c59bef21996160bc61826c8392eac7f2d24" ]; then
-            echo "::error::APK signing certificate mismatch"
-            exit 1
-          fi
-          echo "APK signing certificate verified"
-          "$(dirname "$signer")/aapt" dump badging "repo/$apk" > "$RUNNER_TEMP/badging.txt"
-          package=$(awk -F"'" '/^package: name=/{print $2; exit}' "$RUNNER_TEMP/badging.txt")
-          if [ "$package" != "com.stillshelf.app" ]; then
-            echo "::error::Unexpected APK package: $package"
-            exit 1
-          fi
-          "$(dirname "$signer")/aapt" dump permissions "repo/$apk" > "$RUNNER_TEMP/permissions.txt"
-          cat "$RUNNER_TEMP/permissions.txt"
-          if grep -q REQUEST_INSTALL_PACKAGES "$RUNNER_TEMP/permissions.txt"; then
-            echo "::error::F-Droid APK contains the installation permission"
-            exit 1
-          fi
-          echo "APK package and permissions verified"
+          while IFS=$'\t' read -r tag asset; do
+            apk="repo/StillShelf-$tag-fdroid.apk"
+            "$signer" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-cert.txt"
+            cert=$(sed -nE 's/^(Signer #[0-9]+ certificate|V[0-9]+([.][0-9]+)? Signer: certificate) SHA-256 digest:[[:space:]]*//p' "$RUNNER_TEMP/apk-cert.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sort -u)
+            if [ "$cert" != "7c11480ade8034453fd12540fcac2c59bef21996160bc61826c8392eac7f2d24" ]; then
+              echo "::error::APK signing certificate mismatch: $tag"
+              exit 1
+            fi
+            "$(dirname "$signer")/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging/$tag.txt"
+            "$(dirname "$signer")/aapt" dump permissions "$apk" > "$RUNNER_TEMP/permissions.txt"
+            if grep -q REQUEST_INSTALL_PACKAGES "$RUNNER_TEMP/permissions.txt"; then
+              echo "::error::F-Droid APK contains the installation permission: $tag"
+              exit 1
+            fi
+            echo "Verified signing certificate and permissions: $tag"
+          done < "$RUNNER_TEMP/selected-assets.tsv"
+          python3 scripts/release_channels.py metadata --plan "$RUNNER_TEMP/release-plan.json" --badging "$RUNNER_TEMP/badging" --metadata metadata/com.stillshelf.app.yml
       - name: Copy StillShelf branding and screenshots
         if: steps.release.outputs.publish == 'true'
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ steps.release.outputs.stable_tag }}
         run: |
           set -euo pipefail
           source_dir="$RUNNER_TEMP/stillshelf-source"
@@ -147,16 +121,18 @@ jobs:
               yaml.safe_dump(config, f)
           PY
           fdroid update
+          python3 scripts/release_channels.py validate --plan "$RUNNER_TEMP/release-plan.json" --badging "$RUNNER_TEMP/badging"
       - name: Remove signing material
         if: always()
         run: rm -f config.yml "$RUNNER_TEMP/fdroid.jks"
       - name: Prepare Pages artifact
         if: steps.release.outputs.publish == 'true'
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ steps.release.outputs.stable_tag }}
         run: |
           mkdir -p public
           cp -a repo public/repo
+          cp "$RUNNER_TEMP/release-plan.json" public/release-channels.json
           printf '%s\n' "$RELEASE_TAG" > public/release-tag.txt
       - uses: actions/upload-pages-artifact@v3
         if: steps.release.outputs.publish == 'true'
